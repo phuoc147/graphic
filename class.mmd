@@ -1,0 +1,359 @@
+---
+title: Graphic editor (proposal v4)
+---
+classDiagram
+direction TB
+
+%% Rule: an object holds only its own attributes. Ids and names are issued by a store
+%% and looked up through it (r_get), never written back into the object.
+
+%% ================= Helpers =================
+class KeyGenerator~T~ {
+    <<interface>>
+    +gen_key(map, value: T) any
+}
+class IncrementalKG {
+    -counter: number
+}
+KeyGenerator <|.. IncrementalKG
+
+class BiMap~K-V~ {
+    #kv: Map~K-V~
+    #vk: Map~V-K~
+    +set(key: K, value: V)
+    +get(key: K) V
+    +r_get(value: V) K
+    +has(key: K) bool
+    +has_value(value: V) bool
+    +remove(key: K)
+    +remove_value(value: V)
+    +values() Iterable~V~
+}
+class BiMapStore~K-V~ {
+    -key_generator: KeyGenerator
+    +add(value: V) K
+}
+class OrderedBiMapStore~K-V~ {
+    -order: K[]
+    +add(value: V, index?) K
+    +move(key: K, index)
+}
+BiMap <|-- BiMapStore
+BiMapStore <|-- OrderedBiMapStore
+BiMapStore o-- KeyGenerator
+
+%% ================= Memory =================
+%% Allocators count abstract units; a memory turns units into elements with unit_size
+class MemorySlot {
+    <<interface>>
+    +offset: number
+    +length: number
+}
+class Allocator {
+    <<interface>>
+    +capacity: number
+    +alloc(units) MemorySlot[]
+    +free(slots)
+    +grow(capacity)
+}
+%% One contiguous slot per request, first-fit
+class RangeAllocator {
+    -free_ranges: MemorySlot[]
+}
+%% Hands out segment ids; one unit = one segment
+class SegmentAllocator {
+    -free_segments: number[]
+}
+Allocator <|.. RangeAllocator
+Allocator <|.. SegmentAllocator
+
+%% The access API: same calls whatever memory is behind it (RAM, GPU, a device...)
+%% version grows on every write, so readers can tell the data changed
+class MemoryPointer {
+    +memory: BaseMemory
+    +slots: MemorySlot[]
+    +length: number
+    +version: number
+    +offset_of(index) number
+    +get(index) any
+    +get_batch(index, count) any
+    +set(index, value)
+    +set_batch(index, values)
+}
+
+%% Manages allocation and the pointer names; data can live anywhere, the child decides
+class BaseMemory {
+    <<abstract>>
+    +allocator: Allocator
+    +unit_size: number
+    +stride: number
+    +data: any
+    #pointers: BiMapStore~string-MemoryPointer~
+    +alloc(length, name?) MemoryPointer
+    +attach(slots, length, name?) MemoryPointer
+    +detach(pointer)
+    +free(pointer)
+    +resize(pointer, length)
+    +get_pointer(name) MemoryPointer
+    +name_of(pointer) string
+    +read(offset, count)* any
+    +write(offset, values)*
+    #grow_data(capacity)*
+    #move_data(from, to, length)*
+}
+class CpuMemory {
+    +data: TypedArray
+    +read(offset, count) TypedArray
+    +write(offset, values)
+}
+%% data is a GPUBuffer used directly: write = writeBuffer, read = async copy + mapAsync,
+%% grow / move = copyBufferToBuffer on the GPU
+class WebGPUMemory {
+    +data: GPUBuffer
+    +read(offset, count) Promise
+    +write(offset, values)
+    +destroy()
+}
+BaseMemory <|-- CpuMemory
+BaseMemory <|-- WebGPUMemory
+BaseMemory o-- Allocator
+BaseMemory "1" o-- "*" MemoryPointer
+MemoryPointer *-- MemorySlot
+
+%% ================= Objects =================
+class Transform {
+    +position: Vec3
+    +rotation: Quat
+    +scale: Vec3
+    +toMatrix() Mat4
+}
+class GraphicObject {
+    +transform: Transform
+    +TYPE: number$
+}
+%% Its own attributes only, reached through pointers into memories held by global_ctx
+class MeshObject {
+    +positions: MemoryPointer
+    +normals: MemoryPointer
+    +uvs: MemoryPointer
+    +indices: MemoryPointer
+}
+class GraphicData {
+    <<interface>>
+    +positions: Float32Array
+    +normals: Float32Array
+    +uvs: Float32Array
+    +indices: Uint32Array
+}
+%% Copies GraphicData (e.g. from createCube) into global_ctx memories and returns the object
+class create_mesh {
+    <<function>>
+    +create_mesh(global_ctx, data: GraphicData) MeshObject
+}
+GraphicObject *-- Transform
+GraphicObject <|-- MeshObject
+MeshObject --> MemoryPointer
+create_mesh ..> GraphicData : reads
+create_mesh ..> MeshObject : creates
+
+%% ================= Program =================
+%% A small computer program: GPU half = source, CPU half = run(); own data in ctx, shared data in engine.global_ctx
+%% attach_object / detach_object: the program builds or frees its own GPU form of the object
+class GraphicProgram~Ctx~ {
+    <<abstract>>
+    +name: string
+    +source: string
+    +ctx: Ctx
+    +objects: OrderedBiMapStore~number-GraphicObject~
+    +setup(engine)
+    +run(engine)*
+    +release(engine)
+    +attach_object(engine, object)
+    +detach_object(engine, object)
+}
+class ClearProgram
+class ClearContext {
+    +color: GPUColor
+}
+GraphicProgram <|-- ClearProgram
+ClearProgram *-- ClearContext
+
+%% Default mesh program, method B: one instanced draw per frame, one instance per segment, vertex pulling
+class MeshletProgram {
+    +setup(engine)
+    +run(engine)
+    +attach_object(engine, object)
+    +detach_object(engine, object)
+}
+%% vertex_memory (unit = 64 vertices) and index_memory (unit = 372 indices) share segment_allocator,
+%% so segment k of both belong together; model_memory uses a RangeAllocator
+class MeshletContext {
+    +segment_allocator: SegmentAllocator
+    +vertex_memory: WebGPUMemory
+    +index_memory: WebGPUMemory
+    +model_memory: WebGPUMemory
+    +builder: MeshletBuilder
+    +resources: Map~MeshObject-MeshletResource~
+}
+%% The program's GPU form of one MeshObject; versions = pointer versions at the last upload
+class MeshletResource {
+    +meshlets: Meshlet[]
+    +vertices: MemoryPointer
+    +indices: MemoryPointer
+    +model: MemoryPointer
+    +versions: number[]
+}
+%% One segment: at most 64 vertices and 124 triangles, indices local to the segment
+class Meshlet {
+    +segment: number
+    +vertex_count: number
+    +triangle_count: number
+}
+%% Greedy split; vertices interleaved as position-normal-uv, 8 floats
+class MeshletBuilder {
+    +max_vertices: number
+    +max_triangles: number
+    +build(mesh: MeshObject) MeshletData[]
+}
+class MeshletData {
+    +vertices: Float32Array
+    +indices: Uint32Array
+    +vertex_count: number
+    +triangle_count: number
+}
+GraphicProgram <|-- MeshletProgram
+MeshletProgram *-- MeshletContext
+MeshletContext *-- MeshletResource
+MeshletContext *-- MeshletBuilder
+MeshletContext *-- WebGPUMemory
+MeshletContext *-- SegmentAllocator
+MeshletResource *-- Meshlet
+MeshletResource --> MemoryPointer
+MeshletBuilder ..> MeshObject : reads
+MeshletBuilder ..> MeshletData : creates
+GraphicProgram o-- GraphicObject
+
+%% ================= Engine =================
+class Camera {
+    +eye: Vec3
+    +target: Vec3
+    +up: Vec3
+    +fov_y: number
+    +near: number
+    +far: number
+    +view_projection(aspect) Mat4
+}
+%% Shared by every program; memories holds the scene geometry (e.g. "geometry" f32, "geometry_indices" u32)
+class GlobalContext {
+    +screen: width_height
+    +camera: Camera
+    +time: number
+    +delta: number
+    +memories: BiMapStore~string-BaseMemory~
+}
+GlobalContext --> Camera
+GlobalContext o-- BaseMemory
+
+%% render(): only when needs_redraw; begin_frame, program.run() in queue order, end_frame
+%% redraw: method decorator, sets needs_redraw after the method runs (engine, actor or program)
+class GraphicEngine {
+    <<abstract>>
+    +canvas: HTMLCanvasElement
+    +global_ctx: GlobalContext
+    +needs_redraw: bool
+    #program_store: OrderedBiMapStore~number-GraphicProgram~
+    #object_store: BiMapStore~number-GraphicObject~
+    +add_program(program, index?)
+    +move_program(program, index)
+    +remove_program(program)
+    +program_id(program) number
+    +add_object(object, program)
+    +remove_object(object)
+    +object_id(object) number
+    +get_object(id) GraphicObject
+    +programs() Iterable
+    +objects() Iterable
+    +render()
+    +redraw(target, key, descriptor)$
+    +load()*
+    +resize(width, height)*
+    #begin_frame()*
+    #end_frame()*
+}
+class GraphicEngineFactory {
+    -creators: Map~string-EngineCreator~
+    +register(name, creator)
+    +create(name, canvas) GraphicEngine
+}
+%% Free functions outside the engine (core/setup.ts)
+%% setup_default fills global_ctx (camera, memories), queues ClearProgram + MeshletProgram and returns them
+%% create_graphic creates the Scene, loads it, runs a setup and starts the frame loop
+class setup_default {
+    <<function>>
+    +setup_global_ctx(engine)
+    +setup_default(engine) programs
+    +create_graphic(canvas, setup) scene_and_programs
+}
+GraphicEngine *-- GlobalContext
+GraphicEngine o-- GraphicProgram
+GraphicEngine o-- GraphicObject
+GraphicEngineFactory ..> GraphicEngine : creates
+setup_default ..> GraphicEngine : configures
+
+%% ================= WebGPU =================
+class WebGPUGlobalContext {
+    +device: GPUDevice
+    +encoder: GPUCommandEncoder
+    +canvas_texture: GPUTexture
+    +depth: GPUTexture
+    +pass: GPURenderPassEncoder
+}
+GlobalContext <|-- WebGPUGlobalContext
+
+%% Only general tools; anything specific to one way of drawing lives in that program's ctx
+class WebGPUEngine {
+    +context: GPUCanvasContext
+    +format: GPUTextureFormat
+    +open_pass(clear) GPURenderPassEncoder
+    +close_pass()
+    +request_buffer(owner, name, descriptor) GPUBuffer
+    +release_buffers(owner)
+    +get_module(program) GPUShaderModule
+    +get_render_pipeline(program, key, describe)
+    +get_compute_pipeline(program, key, describe)
+}
+GraphicEngine <|-- WebGPUEngine
+WebGPUEngine *-- WebGPUGlobalContext
+MeshletProgram ..> WebGPUEngine : uses
+ClearProgram ..> WebGPUEngine : uses
+
+%% ================= Editor =================
+class Scene {
+    +engine: GraphicEngine
+    +history: UndoRedoSystem
+    +runner: GraphicActionRunner
+    +update()
+    +submit(actor, action)
+}
+class GraphicActor {
+    +name: string
+    +engine: GraphicEngine
+    +frame_sets: GraphicAction[]
+    +queued_sets: GraphicAction[]
+    +run() bool
+}
+class GraphicActionRunner {
+    -actors: BiMapStore~number-GraphicActor~
+    +actor_id(actor) number
+    +get(id) GraphicActor
+    +find_by_name(name) GraphicActor
+    +run()
+}
+class UndoRedoSystem {
+    +undo()
+    +redo()
+}
+Scene *-- GraphicEngine
+Scene *-- UndoRedoSystem
+Scene *-- GraphicActionRunner
+GraphicActionRunner o-- GraphicActor
